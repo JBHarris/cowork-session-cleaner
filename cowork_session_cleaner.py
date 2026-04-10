@@ -21,6 +21,7 @@ Actions menu:
 """
 
 import os
+import re
 import sys
 import json
 import shutil
@@ -29,7 +30,29 @@ from pathlib import Path
 from datetime import datetime
 
 
-SESSIONS_ROOT = Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
+def _default_sessions_root():
+    """Return the platform-specific Claude local sessions directory."""
+    home = Path.home()
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else home / "AppData" / "Roaming"
+        return base / "Claude" / "local-agent-mode-sessions"
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
+    # Linux / other — follow XDG if set
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else home / ".config"
+    return base / "Claude" / "local-agent-mode-sessions"
+
+
+SESSIONS_ROOT = _default_sessions_root()
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def is_uuid_dir(path):
+    """Return True if path is a directory whose name is a UUID."""
+    return path.is_dir() and UUID_RE.match(path.name) is not None
 
 
 def get_folder_size(path):
@@ -76,27 +99,21 @@ def find_session_json(session_dir):
     or sometimes inside the session directory itself. We look for any .json file
     whose name matches the session UUID pattern.
     """
-    session_uuid = session_dir.name.replace("local_", "")
+    # The metadata file is named exactly like the session directory + ".json"
+    # (e.g. "local_<uuid>/" has a sibling "local_<uuid>.json"). Some older
+    # layouts drop the "local_" prefix, so try both.
+    dir_name = session_dir.name
+    bare_uuid = dir_name.replace("local_", "")
 
-    # Check for <uuid>.json in the session folder itself
-    candidate = session_dir / f"{session_uuid}.json"
-    if candidate.exists():
-        return candidate
-
-    # Check for <uuid>.json in parent (project) folder
-    candidate = session_dir.parent / f"{session_uuid}.json"
-    if candidate.exists():
-        return candidate
-
-    # Broader search: any .json in session dir that could be metadata
-    for f in session_dir.iterdir():
-        if f.suffix == ".json" and f.stem == session_uuid:
-            return f
-
-    # Search parent for any json matching this session
-    for f in session_dir.parent.iterdir():
-        if f.suffix == ".json" and f.stem == session_uuid:
-            return f
+    candidates = [
+        session_dir.parent / f"{dir_name}.json",
+        session_dir / f"{dir_name}.json",
+        session_dir.parent / f"{bare_uuid}.json",
+        session_dir / f"{bare_uuid}.json",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
 
     return None
 
@@ -111,12 +128,12 @@ def get_archive_status(session_dir):
         return False, None, None
 
     try:
-        with open(json_path, "r") as f:
+        with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         is_archived = data.get("isArchived", False)
         title = data.get("title") or data.get("name") or None
         return is_archived, json_path, title
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         return False, json_path, None
 
 
@@ -126,13 +143,13 @@ def set_archive_status(json_path, archived):
         return False
 
     try:
-        with open(json_path, "r") as f:
+        with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         data["isArchived"] = archived
-        with open(json_path, "w") as f:
+        with open(json_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         return True
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         print(f"  Error updating {json_path.name}: {e}")
         return False
 
@@ -145,11 +162,13 @@ def discover_sessions():
         print(f"Sessions directory not found: {SESSIONS_ROOT}")
         sys.exit(1)
 
+    # Only UUID-named folders are session orgs/projects. Skip things like
+    # "skills-plugin" that the Claude app drops next to them.
     for org_dir in SESSIONS_ROOT.iterdir():
-        if not org_dir.is_dir():
+        if not is_uuid_dir(org_dir):
             continue
         for project_dir in org_dir.iterdir():
-            if not project_dir.is_dir():
+            if not is_uuid_dir(project_dir):
                 continue
 
             # Track which session UUIDs have directories
@@ -200,12 +219,12 @@ def discover_sessions():
 
                 # Orphaned JSON — session dir was deleted but metadata remains
                 try:
-                    with open(json_file, "r") as f:
+                    with open(json_file, "r", encoding="utf-8") as f:
                         data = json.load(f)
                     title = data.get("title") or data.get("name") or None
                     is_archived = data.get("isArchived", False)
                     last_mod = os.path.getmtime(json_file)
-                except (json.JSONDecodeError, OSError):
+                except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                     title = None
                     is_archived = False
                     last_mod = 0
@@ -498,79 +517,94 @@ examples:
     filter_group.add_argument("--active", action="store_true", help="Show only active (non-archived) sessions")
     args = parser.parse_args()
 
-    print("\nScanning sessions...")
-    sessions = discover_sessions()
+    def load_sessions():
+        print("\nScanning sessions...")
+        sessions = discover_sessions()
 
-    # Filter by archive status
-    if args.archived:
-        sessions = [s for s in sessions if s["is_archived"]]
-    elif args.active:
-        sessions = [s for s in sessions if not s["is_archived"]]
+        # Filter by archive status
+        if args.archived:
+            sessions = [s for s in sessions if s["is_archived"]]
+        elif args.active:
+            sessions = [s for s in sessions if not s["is_archived"]]
 
-    # Sort
-    if args.sort == "size":
-        sessions.sort(key=lambda s: s["size"], reverse=True)
-    elif args.sort == "name":
-        sessions.sort(key=lambda s: (s["title"] or s["name"]).lower())
-    else:
-        sessions.sort(key=lambda s: s["last_modified"], reverse=True)
+        # Sort
+        if args.sort == "size":
+            sessions.sort(key=lambda s: s["size"], reverse=True)
+        elif args.sort == "name":
+            sessions.sort(key=lambda s: (s["title"] or s["name"]).lower())
+        else:
+            sessions.sort(key=lambda s: s["last_modified"], reverse=True)
 
-    display_sessions(sessions)
+        return sessions
 
-    if not sessions:
-        return
+    sessions = load_sessions()
 
-    # Action menu
-    print("  What would you like to do?")
-    print("    [D] Delete sessions")
-    print("    [A] Archive sessions (hide from Cowork)")
-    print("    [U] Unarchive sessions (restore to Cowork)")
-    print("    [Q] Quit\n")
+    while True:
+        display_sessions(sessions)
 
-    try:
-        action = input("  Action: ").strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        print("\n  Bye.")
-        return
+        if not sessions:
+            return
 
-    if action in ("q", "quit", "exit", ""):
-        print("  Bye.")
-        return
+        # Action menu
+        print("  What would you like to do?")
+        print("    [D] Delete sessions")
+        print("    [A] Archive sessions (hide from Cowork)")
+        print("    [U] Unarchive sessions (restore to Cowork)")
+        print("    [R] Refresh session list")
+        print("    [Q] Quit\n")
 
-    if action not in ("d", "delete", "a", "archive", "u", "unarchive"):
-        print(f"  Unknown action: '{action}'")
-        return
+        try:
+            action = input("  Action: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\n  Bye.")
+            return
 
-    # Select sessions
-    print(f"\n  Enter session numbers.")
-    print("  Examples: 1,3,5  or  1-5  or  all")
-    print("  Press Enter to cancel.\n")
+        if action in ("q", "quit", "exit"):
+            print("  Bye.")
+            return
 
-    try:
-        selection = input("  Select: ").strip()
-    except (KeyboardInterrupt, EOFError):
-        print("\n  Cancelled.")
-        return
+        if action in ("r", "refresh"):
+            sessions = load_sessions()
+            continue
 
-    if not selection:
-        print("  Cancelled.")
-        return
+        if action not in ("d", "delete", "a", "archive", "u", "unarchive"):
+            print(f"  Unknown action: '{action}'")
+            continue
 
-    indices = parse_selection(selection, len(sessions))
+        # Select sessions
+        print(f"\n  Enter session numbers.")
+        print("  Examples: 1,3,5  or  1-5  or  all")
+        print("  Press Enter to cancel.\n")
 
-    if not indices:
-        print("  No valid sessions selected.")
-        return
+        try:
+            selection = input("  Select: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\n  Cancelled.")
+            continue
 
-    selected = [sessions[i] for i in sorted(indices)]
+        if not selection:
+            print("  Cancelled.")
+            continue
 
-    # Dispatch action
-    if action in ("d", "delete"):
-        action_delete(sessions, selected, args.dry_run)
-    elif action in ("a", "archive"):
-        action_archive(sessions, selected, args.dry_run)
-    elif action in ("u", "unarchive"):
-        action_unarchive(sessions, selected, args.dry_run)
+        indices = parse_selection(selection, len(sessions))
+
+        if not indices:
+            print("  No valid sessions selected.")
+            continue
+
+        selected = [sessions[i] for i in sorted(indices)]
+
+        # Dispatch action
+        if action in ("d", "delete"):
+            action_delete(sessions, selected, args.dry_run)
+        elif action in ("a", "archive"):
+            action_archive(sessions, selected, args.dry_run)
+        elif action in ("u", "unarchive"):
+            action_unarchive(sessions, selected, args.dry_run)
+
+        # Reload after any mutating action so the list reflects reality
+        if not args.dry_run:
+            sessions = load_sessions()
 
 
 if __name__ == "__main__":
